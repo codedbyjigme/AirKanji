@@ -8,12 +8,19 @@ export function getDistance(point1, point2) {
 }
 
 /**
- * Calculates the reference palm size (distance from wrist to middle finger knuckle).
+ * Calculates a rotation-invariant dual-axis palm scale.
  */
 export function getPalmScale(landmarks) {
   const wrist = landmarks[0];
-  const middleBase = landmarks[9]; // MCP joint of middle finger
-  return Math.max(0.01, getDistance(wrist, middleBase));
+  const middleBase = landmarks[9];
+  const indexBase = landmarks[5];
+  const pinkyBase = landmarks[17];
+
+  const length = getDistance(wrist, middleBase);
+  const width = getDistance(indexBase, pinkyBase) * 1.15;
+
+  const scale = Math.sqrt(length * length + width * width * 0.6);
+  return Math.max(0.02, scale);
 }
 
 /**
@@ -54,8 +61,7 @@ export function getStablePenPoint(landmarks, pinchRatio) {
 
   const clamp = (val) => Math.max(0.01, Math.min(0.99, val));
 
-  // Blend: 0 = index tip, 0.5 = midpoint between index and thumb
-  const t = Math.max(0, Math.min(1, (0.35 - pinchRatio) / (0.35 - 0.20)));
+  const t = Math.max(0, Math.min(1, (0.35 - pinchRatio) / (0.35 - 0.18)));
   const blend = t * 0.5;
 
   return {
@@ -154,12 +160,26 @@ export class Point2DOneEuroFilter {
 }
 
 /**
+ * Computes calligraphic brush stroke thickness based on velocity.
+ * Slower movement = fuller, deliberate ink width.
+ * Fast flick movement = tapered, dynamic Japanese brush finish (Harai/Hane).
+ */
+export function calculateBrushWidth(baseWidth, speedPxPerMs, currentWidth = baseWidth) {
+  // speed: 0.1 px/ms (slow) to 1.5+ px/ms (fast flick)
+  const speedFactor = Math.max(0.40, Math.min(1.25, 1.15 - speedPxPerMs * 0.55));
+  const targetWidth = baseWidth * speedFactor;
+  // Smooth width transition (exponential smoothing)
+  return currentWidth + (targetWidth - currentWidth) * 0.35;
+}
+
+/**
  * Scale-Invariant Gesture Thresholds.
  */
 export const GESTURE_CONFIG = {
-  // Palm-relative Pinch Thresholds (distance / palmScale)
-  PINCH_START_RATIO: 0.25,     // Start drawing when pinch < 25% of palm size
-  PINCH_RELEASE_RATIO: 0.38,   // Stop drawing when pinch > 38% of palm size
+  // Dual-threshold Pinch (Drawing)
+  PINCH_START_RATIO: 0.26,     // Start drawing when pinch < 26% of dual-axis scale
+  PINCH_RELEASE_RATIO: 0.40,   // Stop drawing when pinch > 40% of dual-axis scale
+  ABSOLUTE_PINCH_MAX: 0.042,   // Raw distance override
 
   // Eraser Timing & Settings
   ERASER_COOLDOWN_MS: 180,     // 180ms pen-lift lockout prevents accidental erasure
@@ -170,11 +190,12 @@ export const GESTURE_CONFIG = {
   STOP_DRAW_FRAMES: 1,         // Instant release (1 frame)
 
   // Dropped-Frame Tolerance
-  LOST_FRAME_GRACE_LIMIT: 3,
+  LOST_FRAME_GRACE_LIMIT: 4,
 
-  // Geometry
+  // Geometry & Anti-Teleport
+  MAX_SINGLE_FRAME_JUMP: 38,   // Max allowable pixel jump per frame during fast flicks
   ERASER_RADIUS: 45,
-  MIN_STROKE_DISTANCE: 1.2,
+  MIN_STROKE_DISTANCE: 1.0,
 };
 
 /**
@@ -208,14 +229,15 @@ export function analyzeHandGestures(landmarks, isCurrentlyWriting, isCurrentlyEr
   const extendedCount = [indexExt, middleExt, ringExt, pinkyExt].filter(Boolean).length;
 
   // Open Palm: at least 3 of 4 fingers extended + thumb separated from index
-  const isOpenPalm = extendedCount >= 3 && pinchRatio > 0.42;
+  const isOpenPalm = extendedCount >= 3 && pinchRatio > 0.44;
 
-  // Scale-invariant Schmitt Trigger for Drawing
+  // Drawing evaluation with raw override & hysteresis
+  const isDirectPinch = rawThumbIndexDist < GESTURE_CONFIG.ABSOLUTE_PINCH_MAX;
   const drawRatioThreshold = isCurrentlyWriting
     ? GESTURE_CONFIG.PINCH_RELEASE_RATIO
     : GESTURE_CONFIG.PINCH_START_RATIO;
 
-  const isDrawGesture = pinchRatio < drawRatioThreshold;
+  const isDrawGesture = isDirectPinch || (pinchRatio < drawRatioThreshold);
   const isEraserGesture = isOpenPalm && !isCurrentlyWriting;
 
   const penPoint = getStablePenPoint(landmarks, pinchRatio);

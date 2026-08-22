@@ -3,6 +3,7 @@ import { FilesetResolver, HandLandmarker } from "@mediapipe/tasks-vision";
 import {
   analyzeHandGestures,
   Point2DOneEuroFilter,
+  calculateBrushWidth,
   GESTURE_CONFIG,
 } from "../utils/gestureMath";
 
@@ -39,6 +40,7 @@ function HandTracker() {
   const [isWriting, setIsWriting] = useState(false);
   const [isErasing, setIsErasing] = useState(false);
   const [fps, setFps] = useState(0);
+  const [inferenceTime, setInferenceTime] = useState(0);
 
   // State mirrors in refs for 60fps loop
   const handDetectedRef = useRef(false);
@@ -68,14 +70,17 @@ function HandTracker() {
     let stream;
     let handLandmarker;
 
-    // Point filters for smoothing
-    const drawPointFilter = new Point2DOneEuroFilter({ minCutoff: 1.0, beta: 0.05 });
+    // Filters for smoothing
+    const drawPointFilter = new Point2DOneEuroFilter({ minCutoff: 1.0, beta: 0.06 });
     const eraserPointFilter = new Point2DOneEuroFilter({ minCutoff: 1.0, beta: 0.04 });
 
     // Bézier stroke tracking
     let lastPoint = null;
     let lastMidPoint = null;
+    let lastPointTime = null;
+    let currentStrokeWidth = brushSizeRef.current;
     let isStrokeActive = false;
+    let lastRawPen = null;
 
     // Timing & cooldowns
     let lastStrokeEndTime = 0;
@@ -90,20 +95,21 @@ function HandTracker() {
     let lastFilteredPen = null;
     let lastFilteredEraser = null;
 
-    // FPS Counter
+    // FPS & Latency Counter
     let frameCount = 0;
     let lastFpsTime = performance.now();
+    let totalInferenceTime = 0;
 
     async function init() {
       try {
         setStatus("loading");
 
-        // 1. Camera Setup
+        // 1. Camera Setup - Hardware-friendly 640x480 for fast 30-60 FPS inference
         stream = await navigator.mediaDevices.getUserMedia({
           video: {
-            width: { ideal: 640 },
-            height: { ideal: 480 },
-            frameRate: { ideal: 30, max: 60 },
+            width: { ideal: 640, max: 640 },
+            height: { ideal: 480, max: 480 },
+            frameRate: { ideal: 60, min: 30 },
           },
           audio: false,
         });
@@ -169,7 +175,7 @@ function HandTracker() {
         drawCtx.save();
         drawCtx.globalCompositeOperation = "source-over";
         drawCtx.strokeStyle = brushColorRef.current;
-        drawCtx.lineWidth = brushSizeRef.current;
+        drawCtx.lineWidth = currentStrokeWidth;
         drawCtx.lineCap = "round";
         drawCtx.lineJoin = "round";
 
@@ -182,19 +188,23 @@ function HandTracker() {
 
       lastPoint = null;
       lastMidPoint = null;
+      lastPointTime = null;
       isStrokeActive = false;
+      lastRawPen = null;
       lastStrokeEndTime = performance.now();
-      drawPointFilter.reset(); // Reset filter history so next stroke starts fresh with 0 magnetic pull
+      drawPointFilter.reset();
     }
 
     function detectHand() {
       const now = performance.now();
 
-      // FPS tracking
+      // FPS and Latency measurement
       frameCount++;
       if (now - lastFpsTime >= 1000) {
         setFps(frameCount);
+        setInferenceTime(Math.round(totalInferenceTime / Math.max(1, frameCount)));
         frameCount = 0;
+        totalInferenceTime = 0;
         lastFpsTime = now;
       }
 
@@ -208,7 +218,11 @@ function HandTracker() {
 
         cursorCtx.clearRect(0, 0, cursorCanvas.width, cursorCanvas.height);
 
+        // Measure vision inference time
+        const inferenceStart = performance.now();
         const results = handLandmarker.detectForVideo(video, now);
+        totalInferenceTime += performance.now() - inferenceStart;
+
         const hasHandLandmarks = results.landmarks && results.landmarks.length > 0;
 
         if (hasHandLandmarks) {
@@ -247,7 +261,6 @@ function HandTracker() {
             releaseConfirmFrames++;
             drawConfirmFrames = 0;
 
-            // Instant release when fingers open beyond release ratio
             if (releaseConfirmFrames >= GESTURE_CONFIG.STOP_DRAW_FRAMES && isWritingRef.current) {
               isWritingRef.current = false;
               setIsWriting(false);
@@ -255,7 +268,7 @@ function HandTracker() {
             }
           }
 
-          // 2. Eraser Gesture (Open Palm with 200ms pen-lift cooldown)
+          // 2. Eraser Gesture
           const inCooldown = now - lastStrokeEndTime < GESTURE_CONFIG.ERASER_COOLDOWN_MS;
 
           if (gesture.isEraserGesture && !isWritingRef.current && !inCooldown) {
@@ -273,43 +286,69 @@ function HandTracker() {
             }
           }
 
-          // === COORDINATE FILTERING ===
-          const rawPenPixel = {
-            x: gesture.penPoint.x * drawingCanvas.width,
-            y: gesture.penPoint.y * drawingCanvas.height,
-          };
+          // === RAW COORDINATES WITH ANTI-TELEPORT OCCLUSION CLAMP ===
+          const targetRawX = gesture.penPoint.x * drawingCanvas.width;
+          const targetRawY = gesture.penPoint.y * drawingCanvas.height;
+
+          let rawPenPixel = { x: targetRawX, y: targetRawY };
+
+          if (isWritingRef.current && isStrokeActive && lastRawPen) {
+            const dx = targetRawX - lastRawPen.x;
+            const dy = targetRawY - lastRawPen.y;
+            const jumpDist = Math.sqrt(dx * dx + dy * dy);
+
+            if (jumpDist > GESTURE_CONFIG.MAX_SINGLE_FRAME_JUMP) {
+              rawPenPixel = {
+                x: lastRawPen.x + (dx / jumpDist) * GESTURE_CONFIG.MAX_SINGLE_FRAME_JUMP,
+                y: lastRawPen.y + (dy / jumpDist) * GESTURE_CONFIG.MAX_SINGLE_FRAME_JUMP,
+              };
+            }
+          }
+
+          lastRawPen = { x: rawPenPixel.x, y: rawPenPixel.y };
+
           const filteredPen = drawPointFilter.filter(rawPenPixel, now);
           lastFilteredPen = filteredPen;
 
-          // === 1. SMOOTH BÉZIER CURVE DRAWING ===
+          // === 1. SMOOTH BÉZIER CURVE DRAWING WITH VELOCITY TAPER ===
           if (isWritingRef.current && filteredPen) {
-            drawCtx.save();
-            drawCtx.globalCompositeOperation = "source-over";
-            drawCtx.strokeStyle = brushColorRef.current;
-            drawCtx.lineWidth = brushSizeRef.current;
-            drawCtx.lineCap = "round";
-            drawCtx.lineJoin = "round";
-
             if (!isStrokeActive) {
               lastPoint = filteredPen;
               lastMidPoint = filteredPen;
+              lastPointTime = now;
+              currentStrokeWidth = brushSizeRef.current;
               isStrokeActive = true;
 
               // Initial dot
+              drawCtx.save();
+              drawCtx.globalCompositeOperation = "source-over";
               drawCtx.beginPath();
-              drawCtx.arc(filteredPen.x, filteredPen.y, brushSizeRef.current / 4, 0, Math.PI * 2);
+              drawCtx.arc(filteredPen.x, filteredPen.y, brushSizeRef.current / 3, 0, Math.PI * 2);
               drawCtx.fillStyle = brushColorRef.current;
               drawCtx.fill();
+              drawCtx.restore();
             } else {
               const dx = filteredPen.x - lastPoint.x;
               const dy = filteredPen.y - lastPoint.y;
               const dist = Math.sqrt(dx * dx + dy * dy);
+              const dt = Math.max(1, now - (lastPointTime || now));
 
               if (dist >= GESTURE_CONFIG.MIN_STROKE_DISTANCE) {
+                // Calculate dynamic brush width based on speed
+                const speed = dist / dt; // px per ms
+                currentStrokeWidth = calculateBrushWidth(brushSizeRef.current, speed, currentStrokeWidth);
+
                 const currentMidPoint = {
                   x: (lastPoint.x + filteredPen.x) / 2,
                   y: (lastPoint.y + filteredPen.y) / 2,
                 };
+
+                drawCtx.save();
+                drawCtx.globalCompositeOperation = "source-over";
+                drawCtx.strokeStyle = brushColorRef.current;
+                drawCtx.lineWidth = currentStrokeWidth;
+                drawCtx.lineCap = "round";
+                drawCtx.lineJoin = "round";
 
                 drawCtx.beginPath();
                 drawCtx.moveTo(lastMidPoint.x, lastMidPoint.y);
@@ -320,12 +359,13 @@ function HandTracker() {
                   currentMidPoint.y
                 );
                 drawCtx.stroke();
+                drawCtx.restore();
 
                 lastPoint = filteredPen;
                 lastMidPoint = currentMidPoint;
+                lastPointTime = now;
               }
             }
-            drawCtx.restore();
           }
 
           // === 2. ERASER EXECUTION ===
@@ -380,7 +420,7 @@ function HandTracker() {
             cursorCtx.arc(
               filteredPen.x,
               filteredPen.y,
-              isPinching ? brushSizeRef.current / 2 + 3 : 5,
+              isPinching ? currentStrokeWidth / 2 + 2 : 5,
               0,
               Math.PI * 2
             );
@@ -406,7 +446,7 @@ function HandTracker() {
               cursorCtx.strokeStyle = "#ffffff";
               cursorCtx.lineWidth = 2;
               cursorCtx.beginPath();
-              cursorCtx.arc(lastFilteredPen.x, lastFilteredPen.y, brushSizeRef.current / 2 + 3, 0, Math.PI * 2);
+              cursorCtx.arc(lastFilteredPen.x, lastFilteredPen.y, currentStrokeWidth / 2 + 2, 0, Math.PI * 2);
               cursorCtx.fill();
               cursorCtx.stroke();
             }
@@ -538,7 +578,7 @@ function HandTracker() {
         </div>
 
         <div className="status-badge badge-neutral">
-          FPS: {fps}
+          FPS: {fps} {inferenceTime > 0 && <span style={{ opacity: 0.7, fontSize: "0.75rem" }}>({inferenceTime}ms)</span>}
         </div>
       </div>
     </div>
