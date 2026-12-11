@@ -1,3 +1,4 @@
+import { analyzeKanjiCanvas } from "../utils/analyzeKanji";
 import { useEffect, useRef, useState, useCallback } from "react";
 import { FilesetResolver, HandLandmarker } from "@mediapipe/tasks-vision";
 import {
@@ -42,6 +43,12 @@ function HandTracker() {
   const [fps, setFps] = useState(0);
   const [inferenceTime, setInferenceTime] = useState(0);
 
+  // Gemini Kanji Recognition & Translation Screen State
+  const [kanjiResult, setKanjiResult] = useState(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [showTranslationScreen, setShowTranslationScreen] = useState(false);
+  const analyzeTimerRef = useRef(null);
+
   // State mirrors in refs for 60fps loop
   const handDetectedRef = useRef(false);
   const isWritingRef = useRef(false);
@@ -58,12 +65,40 @@ function HandTracker() {
   };
 
   const clearCanvas = useCallback(() => {
+    if (analyzeTimerRef.current) {
+      clearTimeout(analyzeTimerRef.current);
+      analyzeTimerRef.current = null;
+    }
+    setKanjiResult(null);
+
     const drawingCanvas = drawingCanvasRef.current;
     if (drawingCanvas) {
       const ctx = drawingCanvas.getContext("2d");
       ctx.clearRect(0, 0, drawingCanvas.width, drawingCanvas.height);
     }
   }, []);
+
+  const handleOpenTranslationScreen = async () => {
+    setShowTranslationScreen(true);
+
+    if (!kanjiResult && !isAnalyzing && drawingCanvasRef.current) {
+      if (analyzeTimerRef.current) {
+        clearTimeout(analyzeTimerRef.current);
+        analyzeTimerRef.current = null;
+      }
+      setIsAnalyzing(true);
+      try {
+        const result = await analyzeKanjiCanvas(drawingCanvasRef.current);
+        if (result && result.kanji !== "?") {
+          setKanjiResult(result);
+        }
+      } catch (err) {
+        console.error("Kanji translation error:", err);
+      } finally {
+        setIsAnalyzing(false);
+      }
+    }
+  };
 
   useEffect(() => {
     let animationId;
@@ -99,6 +134,25 @@ function HandTracker() {
     let frameCount = 0;
     let lastFpsTime = performance.now();
     let totalInferenceTime = 0;
+
+    function triggerKanjiAnalysis() {
+      if (analyzeTimerRef.current) {
+        clearTimeout(analyzeTimerRef.current);
+      }
+      analyzeTimerRef.current = setTimeout(async () => {
+        setIsAnalyzing(true);
+        try {
+          const result = await analyzeKanjiCanvas(drawingCanvasRef.current);
+          if (result && result.kanji !== "?") {
+            setKanjiResult(result);
+          }
+        } catch (err) {
+          console.error("Kanji recognition error:", err);
+        } finally {
+          setIsAnalyzing(false);
+        }
+      }, 1500);
+    }
 
     async function init() {
       try {
@@ -251,6 +305,12 @@ function HandTracker() {
               isWritingRef.current = true;
               setIsWriting(true);
 
+              // Cancel pending AI analysis while user adds more strokes
+              if (analyzeTimerRef.current) {
+                clearTimeout(analyzeTimerRef.current);
+                analyzeTimerRef.current = null;
+              }
+
               if (isErasingRef.current) {
                 isErasingRef.current = false;
                 setIsErasing(false);
@@ -265,6 +325,7 @@ function HandTracker() {
               isWritingRef.current = false;
               setIsWriting(false);
               endStroke(drawCtx);
+              triggerKanjiAnalysis();
             }
           }
 
@@ -276,6 +337,7 @@ function HandTracker() {
             if (eraseConfirmFrames >= GESTURE_CONFIG.ERASER_CONFIRM_FRAMES && !isErasingRef.current) {
               isErasingRef.current = true;
               setIsErasing(true);
+              setKanjiResult(null);
             }
           } else {
             eraseConfirmFrames = 0;
@@ -460,6 +522,7 @@ function HandTracker() {
               isWritingRef.current = false;
               setIsWriting(false);
               endStroke(drawCtx);
+              triggerKanjiAnalysis();
             }
             if (isErasingRef.current) {
               isErasingRef.current = false;
@@ -484,6 +547,9 @@ function HandTracker() {
 
     return () => {
       cancelAnimationFrame(animationId);
+      if (analyzeTimerRef.current) {
+        clearTimeout(analyzeTimerRef.current);
+      }
       if (stream) {
         stream.getTracks().forEach((track) => track.stop());
       }
@@ -531,14 +597,31 @@ function HandTracker() {
           </div>
         </div>
 
-        {/* Clear Button */}
-        <button type="button" className="clear-btn" onClick={clearCanvas}>
-          Clear Canvas
-        </button>
+        {/* Action Buttons */}
+        <div className="tool-group">
+          <button
+            type="button"
+            className="translate-btn"
+            onClick={
+              showTranslationScreen
+                ? () => setShowTranslationScreen(false)
+                : handleOpenTranslationScreen
+            }
+          >
+            {showTranslationScreen ? "← Back to Canvas" : "Translate 漢"}
+          </button>
+
+          <button type="button" className="clear-btn" onClick={clearCanvas}>
+            Clear Canvas
+          </button>
+        </div>
       </div>
 
-      {/* Viewport Area */}
-      <div className="viewport">
+      {/* Viewport Area (kept mounted so webcam & drawn strokes stay intact) */}
+      <div
+        className="viewport"
+        style={{ display: showTranslationScreen ? "none" : "block" }}
+      >
         {status === "loading" && (
           <div className="viewport-overlay">
             <div className="spinner" />
@@ -565,7 +648,104 @@ function HandTracker() {
 
         {/* Layer 2: Real-time pointer & eraser feedback */}
         <canvas ref={cursorCanvasRef} className="overlay-canvas cursor-layer" />
+
+        {/* Layer 3: Glassy AI Kanji Result Card */}
+        {(isAnalyzing || kanjiResult) && (
+          <div
+            className="kanji-result-card"
+            onClick={() => !isAnalyzing && setShowTranslationScreen(true)}
+            title="Click to open full translation screen"
+          >
+            {isAnalyzing ? (
+              <div className="kanji-analyzing">
+                <span className="mini-spinner" />
+                <span>Reading Kanji...</span>
+              </div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="kanji-close-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setKanjiResult(null);
+                  }}
+                  aria-label="Close result"
+                >
+                  ×
+                </button>
+                <div className="kanji-char">{kanjiResult.kanji}</div>
+                <div className="kanji-details">
+                  <div className="kanji-meaning">{kanjiResult.meaning}</div>
+                  <div className="kanji-reading">{kanjiResult.reading}</div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
       </div>
+
+      {/* Second Screen: Matching Glassy Translation & Meaning View */}
+      {showTranslationScreen && (
+        <div className="translation-screen">
+          {isAnalyzing ? (
+            <div className="translation-empty">
+              <div className="spinner" />
+              <p>Analyzing your handwritten Kanji with Gemini AI...</p>
+            </div>
+          ) : kanjiResult ? (
+            <div className="translation-content">
+              <div className="translation-hero">
+                <div className="translation-kanji-box">
+                  <span className="translation-kanji-char">{kanjiResult.kanji}</span>
+                  <span className="translation-strokes">
+                    {kanjiResult.strokeCount} strokes &bull; {kanjiResult.confidence} match
+                  </span>
+                </div>
+
+                <div className="translation-primary">
+                  <span className="translation-tag">English Translation</span>
+                  <h2 className="translation-meaning">{kanjiResult.meaning}</h2>
+                  <p className="translation-description">{kanjiResult.detailedMeaning}</p>
+                </div>
+              </div>
+
+              <div className="translation-grid">
+                <div className="translation-info-card">
+                  <span className="info-card-label">On&apos;yomi (Chinese Reading)</span>
+                  <span className="info-card-value">{kanjiResult.onyomi}</span>
+                </div>
+
+                <div className="translation-info-card">
+                  <span className="info-card-label">Kun&apos;yomi (Japanese Reading)</span>
+                  <span className="info-card-value">{kanjiResult.kunyomi}</span>
+                </div>
+
+                <div className="translation-info-card translation-info-wide">
+                  <span className="info-card-label">Common Example Word</span>
+                  <span className="info-card-value">{kanjiResult.exampleWord}</span>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="translation-empty">
+              <span className="empty-kanji-icon">空字</span>
+              <h3>No Kanji Drawn Yet</h3>
+              <p>
+                Go back to the canvas, pinch your thumb and index finger to draw a Kanji in the air,
+                then click <strong>Translate 漢</strong> to see its meaning and readings.
+              </p>
+              <button
+                type="button"
+                className="translate-btn"
+                onClick={() => setShowTranslationScreen(false)}
+              >
+                Start Drawing
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Status Bar */}
       <div className="status-bar">
