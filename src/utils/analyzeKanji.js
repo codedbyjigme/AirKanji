@@ -1,95 +1,129 @@
-import { GoogleGenAI, Type } from "@google/genai";
+const OCR_API_KEY = import.meta.env.VITE_OCR_SPACE_API_KEY || "helloworld";
 
-const ai = new GoogleGenAI({
-  apiKey: import.meta.env.VITE_GEMINI_API_KEY,
-});
-
+/**
+ * Un-mirrors the drawing canvas, converts neon strokes into crisp black ink
+ * on a white background, extracts the Kanji via OCR.space (Engine 2, Japanese),
+ * and enriches it with readings & meanings from kanjiapi.dev.
+ */
 export async function analyzeKanjiCanvas(drawingCanvas) {
   if (!drawingCanvas) return null;
 
+  // 1. Create an offscreen canvas with solid white background + dark ink strokes
   const exportCanvas = document.createElement("canvas");
   exportCanvas.width = drawingCanvas.width;
   exportCanvas.height = drawingCanvas.height;
   const ctx = exportCanvas.getContext("2d");
 
-  // Dark slate background ensures all brush colors (including White, Cyan, Gold) stay high-contrast
-  ctx.fillStyle = "#0f172a";
+  ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
 
-  // Un-mirror horizontally to match what the user saw on screen
+  // Un-mirror horizontally and turn bright brush strokes into solid black ink for OCR
+  ctx.save();
   ctx.translate(exportCanvas.width, 0);
   ctx.scale(-1, 1);
+  ctx.filter = "brightness(0)";
   ctx.drawImage(drawingCanvas, 0, 0);
+  ctx.restore();
 
-  const base64Image = exportCanvas.toDataURL("image/png").split(",")[1];
+  const base64Image = exportCanvas.toDataURL("image/png");
 
-  const response = await ai.models.generateContent({
-    model: "gemini-2.5-flash",
-    contents: [
-      {
-        inlineData: {
-          mimeType: "image/png",
-          data: base64Image,
-        },
-      },
-      "Identify the handwritten Japanese Kanji (or Kana) drawn in this image. Even if the air-drawn strokes are slightly messy or disconnected, determine the closest intended character and provide its readings, English meanings, stroke count, and one common example word.",
-    ],
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          kanji: {
-            type: Type.STRING,
-            description: "The single recognized Japanese Kanji or Kana character (e.g., 水, 空, 愛). Return '?' if unrecognizable.",
-          },
-          reading: {
-            type: Type.STRING,
-            description: "Combined main reading in kana and romaji (e.g., みず / スイ (mizu / sui)).",
-          },
-          onyomi: {
-            type: Type.STRING,
-            description: "On'yomi reading in katakana and romaji (e.g., スイ (sui)), or '—' if none.",
-          },
-          kunyomi: {
-            type: Type.STRING,
-            description: "Kun'yomi reading in hiragana and romaji (e.g., みず (mizu)), or '—' if none.",
-          },
-          meaning: {
-            type: Type.STRING,
-            description: "Primary English meaning (e.g., Water).",
-          },
-          detailedMeaning: {
-            type: Type.STRING,
-            description: "1-2 sentence explanation of the kanji's meanings and usage.",
-          },
-          strokeCount: {
-            type: Type.INTEGER,
-            description: "Standard stroke count of the kanji.",
-          },
-          exampleWord: {
-            type: Type.STRING,
-            description: "One common Japanese word using this kanji with reading and meaning (e.g., 水曜日 (すいようび) - Wednesday).",
-          },
-          confidence: {
-            type: Type.STRING,
-            description: "High, Medium, or Low",
-          },
-        },
-        required: [
-          "kanji",
-          "reading",
-          "onyomi",
-          "kunyomi",
-          "meaning",
-          "detailedMeaning",
-          "strokeCount",
-          "exampleWord",
-          "confidence",
-        ],
-      },
-    },
+  // 2. Send to OCR.space Free API (Engine 2 is best for single characters & handwriting)
+  const formData = new FormData();
+  formData.append("apikey", OCR_API_KEY);
+  formData.append("base64Image", base64Image);
+  formData.append("language", "jpn");
+  formData.append("OCREngine", "2");
+  formData.append("scale", "true");
+  formData.append("isTable", "false");
+
+  const ocrResponse = await fetch("https://api.ocr.space/parse/image", {
+    method: "POST",
+    body: formData,
   });
 
-  return JSON.parse(response.text);
+  if (!ocrResponse.ok) {
+    throw new Error(`OCR.space HTTP error: ${ocrResponse.status}`);
+  }
+
+  const ocrData = await ocrResponse.json();
+
+  if (ocrData.IsErroredOnProcessing) {
+    const errMsg = Array.isArray(ocrData.ErrorMessage)
+      ? ocrData.ErrorMessage.join(", ")
+      : ocrData.ErrorMessage || "OCR processing failed.";
+    throw new Error(errMsg);
+  }
+
+  const rawParsedText = ocrData?.ParsedResults?.[0]?.ParsedText || "";
+  // Strip whitespace/punctuation and grab the first Japanese character (Kanji, Hiragana, or Katakana)
+  const cleanedText = rawParsedText.replace(/\s+/g, "").trim();
+  const japaneseMatch = cleanedText.match(/[\u4E00-\u9FAF\u3400-\u4DBF\u3040-\u309F\u30A0-\u30FF]/);
+  const detectedChar = japaneseMatch ? japaneseMatch[0] : cleanedText.charAt(0);
+
+  if (!detectedChar) {
+    return {
+      kanji: "?",
+      reading: "No character detected",
+      onyomi: "—",
+      kunyomi: "—",
+      meaning: "Unrecognized Stroke",
+      detailedMeaning: "Try drawing larger strokes with the Bold brush size and pause briefly after finishing.",
+      strokeCount: 0,
+      exampleWord: "—",
+      confidence: "Low",
+    };
+  }
+
+  // 3. Look up readings, stroke count & English meanings from free KanjiAPI
+  try {
+    const dictRes = await fetch(
+      `https://kanjiapi.dev/v1/kanji/${encodeURIComponent(detectedChar)}`
+    );
+
+    if (dictRes.ok) {
+      const dict = await dictRes.json();
+      const onyomi = dict.on_readings?.length ? dict.on_readings.join(", ") : "—";
+      const kunyomi = dict.kun_readings?.length ? dict.kun_readings.join(", ") : "—";
+      const combinedReading = [dict.kun_readings?.[0], dict.on_readings?.[0]]
+        .filter(Boolean)
+        .join(" / ") || "Kana / Symbol";
+      const primaryMeaning = dict.meanings?.[0]
+        ? capitalize(dict.meanings[0])
+        : "Recognized Character";
+      const allMeanings = dict.meanings?.length
+        ? dict.meanings.map(capitalize).join(", ")
+        : "Japanese character recognized via OCR.space.";
+
+      return {
+        kanji: detectedChar,
+        reading: combinedReading,
+        onyomi,
+        kunyomi,
+        meaning: primaryMeaning,
+        detailedMeaning: `Meanings: ${allMeanings}.`,
+        strokeCount: dict.stroke_count || 0,
+        exampleWord: dict.heisig_en ? `Keyword: ${capitalize(dict.heisig_en)}` : allMeanings,
+        confidence: "High",
+      };
+    }
+  } catch (dictErr) {
+    console.warn("KanjiAPI lookup skipped:", dictErr);
+  }
+
+  // Fallback if character is Kana (hiragana/katakana) or not in Kanji dictionary
+  return {
+    kanji: detectedChar,
+    reading: detectedChar,
+    onyomi: "—",
+    kunyomi: detectedChar,
+    meaning: "Japanese Kana / Character",
+    detailedMeaning: `Recognized character "${detectedChar}" via OCR.space Japanese engine.`,
+    strokeCount: 0,
+    exampleWord: "—",
+    confidence: "Medium",
+  };
+}
+
+function capitalize(str) {
+  return str ? str.charAt(0).toUpperCase() + str.slice(1) : "";
 }

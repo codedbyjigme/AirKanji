@@ -10,7 +10,6 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@google/genai": "^3.9.0",
     "@mediapipe/tasks-vision": "^1.0.1",
     "ogl": "^1.0.11",
     "react": "^19.2.8",
